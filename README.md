@@ -28,7 +28,8 @@ A página [`/auditoria`](#auditoria-de-planilhas-alterdata) faz essa conferênci
         ▼
 GitHub Actions ──► scripts/sync-tabelas.ts
                         │
-                        ├─ Puppeteer abre o portal gov.br/sped e descobre os arquivos
+                        ├─ lista os arquivos pela REST API do portal gov.br/sped
+                        │  (Puppeteer de reserva; ponte na Cloudflare se o gov.br recusar o runner)
                         ├─ baixa cada tabela (.doc / .docx) com fetch nativo
                         ├─ converte os documentos do Word em linhas e colunas
                         └─ grava public/data/tabelas-sped.json
@@ -43,9 +44,11 @@ commit + push na main ──► Vercel faz o deploy ──► página atualizada
 
 A aplicação não tem banco de dados nem backend em produção. Os dados são um único arquivo JSON estático servido junto com o site, e a busca roda inteira no navegador com [Fuse.js](https://www.fusejs.io/). Custo de operação: zero.
 
-### Por que Puppeteer
+### Como os arquivos são descobertos
 
-O portal [gov.br/sped](https://www.gov.br/sped/pt-br/assuntos/escrituracoes-digitais/efd-contribuicoes/tabelas-de-codigos/) é uma aplicação Plone/Volto renderizada no cliente. O HTML que o servidor entrega tem menos de 800 caracteres de texto; a lista de arquivos só existe depois que o JavaScript roda. Um `fetch` simples (ou axios + cheerio) enxerga apenas o esqueleto da página e não encontra link nenhum. Por isso a descoberta das URLs usa um navegador headless.
+O portal [gov.br/sped](https://www.gov.br/sped/pt-br/assuntos/escrituracoes-digitais/efd-contribuicoes/tabelas-de-codigos/) é uma aplicação Plone/Volto renderizada no cliente. O HTML que o servidor entrega tem menos de 800 caracteres de texto; a lista de arquivos é montada pelo JavaScript a partir da REST API do Plone (`/sped/++api++/...`). Um `fetch` da página (ou axios + cheerio) enxerga só o esqueleto e não encontra link nenhum.
+
+O robô lê essa REST API direto: são as mesmas URLs, na mesma ordem em que a página as mostra, sem navegador. O título também vem limpo, ao contrário do texto do link, que traz "Criado há 6 meses" colado ao título. Era daí que vinham versões como `1.37C` na tela. Se a API não responder, o robô cai para o Puppeteer (navegador headless), que renderiza a página como uma pessoa veria.
 
 ### O que entra no JSON
 
@@ -171,6 +174,8 @@ separada de `src/<área>/`, que é como a ferramenta lê e mostra.
 ```text
 .github/workflows/sync-sped.yml   cron diário: sync → diff → commit → push
 scripts/sync-tabelas.ts           robô de coleta e parsing
+scripts/rede.ts                   conexão direta e, se o gov.br recusar, a ponte
+ponte/worker.js                   ponte para o gov.br (Cloudflare Worker)
 scripts/testes/                   suíte do Node (npm run teste)
 
 public/data/tabelas-sped.json     tabelas 4.3.x da Receita (gerado; commitado)
@@ -207,22 +212,39 @@ src/tipos/tabelas-receita.ts      interface RegraTabelaSped
 O workflow [`sync-sped.yml`](.github/workflows/sync-sped.yml):
 
 1. Faz checkout e instala as dependências com Node 22.
-2. Restaura o Chrome do Puppeteer do cache do Actions (evita baixar ~170 MB a cada run).
-3. Executa `scripts/sync-tabelas.ts`, que também baixa a nomenclatura NCM do Siscomex (falha ali não derruba o run: a versão anterior fica).
+2. Restaura o Chrome do Puppeteer do cache do Actions (evita baixar ~170 MB a cada run). Ele só é aberto se a REST API do portal falhar.
+3. Executa `scripts/sync-tabelas.ts`, que também baixa a nomenclatura NCM do Siscomex (falha ali não derruba o run: a versão anterior fica). Se o gov.br recusar a conexão do runner, o robô segue pela [ponte](#ponte-para-o-govbr).
 4. Se algo em `public/data/` mudou, faz commit como `github-actions[bot]` e push na `main`. Sem mudança, não há commit — e o carimbo de atualização só é reescrito quando os dados mudam, então não há commit diário.
 
 Salvaguardas do robô:
 
-- **Insiste antes de desistir.** A listagem de arquivos do portal depende de JavaScript que às vezes não responde. Cada seção é recarregada até 3 vezes; se ainda assim não renderizar, o robô consulta a REST API do Plone (`/sped/++api++/...`), que devolve a mesma lista em JSON.
+- **Insiste antes de desistir.** A REST API do Plone vem primeiro, com até 3 tentativas por página. Se ela falhar, o Puppeteer abre as páginas e recarrega cada seção até 3 vezes antes de desistir dela.
 - **Nunca publica base vazia ou parcial.** Se um arquivo falhar no download, ele é pulado — mas se isso encolher a base para menos de 80% da anterior, o script aborta sem tocar no JSON. Instabilidade do portal não vira dado errado no ar.
 - **Chrome sempre fechado.** O navegador é encerrado no `finally`, mesmo em erro, para não deixar o runner do Actions pendurado.
 - **Pacote consolidado tem prioridade.** Se a Receita voltar a publicar as tabelas em `.zip`/`.txt` delimitado por `|`, o robô passa a usá-lo automaticamente.
+- **Falha que se explica.** No Actions, o motivo de uma falha e o uso da ponte viram anotações no resumo do run e no e-mail de aviso, em vez de só "exit code 1".
+
+### Ponte para o gov.br
+
+Desde 21/11/2026 o `www.gov.br` aceita a conexão dos runners do GitHub Actions e a derruba cerca de 10 s depois (`ECONNRESET`). Da rede brasileira de quem desenvolve, tudo funciona. O bloqueio é por rede, não por país: do exterior, a maioria das origens recebe a página normalmente.
+
+O robô tenta sempre a conexão direta primeiro. Quando ela cai, repete o pedido por uma ponte — um Cloudflare Worker ([`ponte/worker.js`](ponte/worker.js)) que busca a URL a partir da rede da Cloudflare — e manda o resto da execução por ela. Se o bloqueio acabar, a ponte deixa de ser usada sem ninguém mexer em nada; enquanto for necessária, cada run mostra um aviso dizendo isso.
+
+A ponte só repassa `GET`, só para o portal do SPED e para a nomenclatura do Siscomex, e exige um token: não é um proxy aberto.
+
+Para implantar (o plano gratuito da Cloudflare basta):
+
+1. Gere um token: `openssl rand -hex 32`.
+2. Na Cloudflare, em **Workers & Pages → Create → Worker**, crie o Worker e troque o código pelo conteúdo de `ponte/worker.js`. Em **Settings → Variables and Secrets**, crie o segredo `PONTE_TOKEN` com o token. Pela linha de comando: `cd ponte && npx wrangler deploy && npx wrangler secret put PONTE_TOKEN`.
+3. No GitHub, em **Settings → Secrets and variables → Actions**, crie o segredo `PONTE_TOKEN` (o mesmo token) e a variável `PONTE_URL` (o endereço `https://….workers.dev` do Worker).
+4. Rode o workflow à mão (**Actions → Sync Sped Data → Run workflow**). No resumo do run deve aparecer o aviso de que a conexão direta com `www.gov.br` falhou e a execução seguiu pela ponte.
 
 ## Limitações conhecidas
 
 - **NCMs com 4, 6 ou 8 dígitos.** O portal referencia posições (`02.01`) e capítulos inteiros, não só códigos completos. O JSON preserva isso, e a consulta casa um pelo outro na hora da busca: `27101259` encontra a regra registrada como `2710`.
 - **Alíquota é só a de PIS, e só quando é percentual.** As tabelas 4.3.10 e 4.3.17 trazem PIS e COFINS separados; a interface guarda um campo. A 4.3.11 (CST 03) publica alíquotas em R$ por unidade de medida, que não cabem na coluna "%" — ficam de fora.
 - **Datas só com o separador normalizado.** `01/2011` e `08/03/2013` são mantidas como publicadas (`15/12/2011 *` e `01042026` viram `15/12/2011` e `01/04/2026`); o robô não reescreve dia e mês, para não arriscar invertê-los.
+- **A NCM do Siscomex aceita 3 downloads por hora por IP.** Rodar `npm run sync` mais vezes que isso faz a NCM responder `HTTP 422`; o robô mantém a versão anterior e segue. O robô do Actions baixa uma vez por dia.
 - **Tabela 4.3.11 (CST 03) é a mais irregular do portal.** Muda de leiaute no meio do documento e usa subitens numéricos; os registros dela são os menos confiáveis do JSON.
 - **Deploy automático na Vercel.** Em contas Hobby, a Vercel só dispara deploy para commits do dono da conta. Se o commit do `github-actions[bot]` não gerar deploy, a alternativa é acionar um [Deploy Hook](https://vercel.com/docs/deploy-hooks) da Vercel ao final do workflow.
 

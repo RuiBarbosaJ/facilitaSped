@@ -1,0 +1,8 @@
+# Implantação da ponte pela linha de comando (alternativa ao painel da Cloudflare).
+#   cd ponte
+#   npx wrangler login
+#   npx wrangler deploy
+#   npx wrangler secret put PONTE_TOKEN
+name = "ponte-govbr"
+main = "worker.js"
+compatibility_date = "2026-11-01"

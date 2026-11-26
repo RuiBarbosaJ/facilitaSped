@@ -2,12 +2,15 @@
  * Robô de sincronização das Tabelas de Códigos do SPED EFD-Contribuições.
  *
  * O portal gov.br/sped é uma SPA (Plone 6 / Volto): o HTML servido pelo backend
- * tem menos de 800 caracteres de texto e os blocos de arquivos são injetados
- * depois, via JavaScript. Por isso a coleta usa Puppeteer (navegador real) em vez
- * de axios + cheerio, que enxergavam apenas o esqueleto da página.
+ * tem menos de 800 caracteres de texto, e a listagem de arquivos é montada no
+ * navegador a partir da REST API do Plone (`/sped/++api++/...`). O robô lê essa
+ * mesma API: são as mesmas URLs, na mesma ordem, e com o título limpo. O
+ * Puppeteer (navegador real) fica de reserva para quando ela não responder.
  *
- * Fluxo: Puppeteer descobre as URLs -> fetch nativo baixa os binários ->
- * o conteúdo é convertido em linhas/colunas -> grava public/data/tabelas-sped.json.
+ * Fluxo: REST API (ou Puppeteer) descobre as URLs -> fetch nativo baixa os
+ * binários -> o conteúdo é convertido em linhas/colunas -> grava
+ * public/data/tabelas-sped.json. Todo acesso à rede passa por scripts/rede.ts,
+ * que recorre à ponte (ponte/worker.js) quando o gov.br derruba a conexão.
  */
 
 import fs from 'fs';
@@ -19,6 +22,7 @@ import AdmZip from 'adm-zip';
 import WordExtractor from 'word-extractor';
 
 import type { NcmOficial, RegraTabelaSped, SincronizacaoMeta, TabelaNcm } from '../src/tipos/tabelas-receita';
+import { criarRede, descreverFalha, type Rede } from './rede';
 
 const PAGE_URL =
   'https://www.gov.br/sped/pt-br/assuntos/escrituracoes-digitais/efd-contribuicoes/tabelas-de-codigos/';
@@ -88,12 +92,23 @@ async function lancarNavegador(): Promise<Browser> {
 }
 
 /** Coleta todos os links de arquivo (@@download / @@display-file / extensão) da página atual. */
-function coletarArquivosDoDom(page: Page): Promise<ArquivoAlvo[]> {
-  return page.evaluate(() =>
+async function coletarArquivosDoDom(page: Page): Promise<ArquivoAlvo[]> {
+  const links = await page.evaluate(() =>
     Array.from(document.querySelectorAll('a'))
       .map((a) => ({ url: a.href, titulo: (a.textContent || '').trim() }))
       .filter(({ url }) => /@@download|@@display-file|\.(zip|txt|docx?|xlsx?)(\?|$)/i.test(url))
   );
+  return links.map(({ url, titulo }) => ({ url, titulo: limparTituloDoDom(titulo) }));
+}
+
+/**
+ * O texto do link traz, colado ao título, o metadado que o portal exibe embaixo
+ * dele: "…Versão 1.37Criado há 6 mesesModificado há um mês". Sem o corte, a
+ * versão era lida como "1.37C", e era isso que a tela mostrava. A REST API
+ * entrega o título limpo, e os dois caminhos de descoberta têm de concordar.
+ */
+function limparTituloDoDom(titulo: string): string {
+  return titulo.replace(/\s*(?:Criado|Modificado) há [\s\S]*$/, '').trim();
 }
 
 /**
@@ -123,8 +138,83 @@ async function esperarListagem(page: Page): Promise<boolean> {
  * "Tabelas em formato txt"). Prioridade 2: os arquivos publicados dentro de cada
  * seção. Hoje o portal só oferece a segunda forma, mas a primeira é mantida para
  * que o robô aproveite o pacote automaticamente caso a Receita volte a publicá-lo.
+ *
+ * A REST API do Plone vem primeiro: é de onde o próprio portal monta a
+ * listagem, responde sem navegador e passa pela ponte quando o gov.br recusa o
+ * runner. O Puppeteer só entra se ela falhar.
  */
-async function descobrirArquivos(page: Page): Promise<ArquivoAlvo[]> {
+async function descobrirArquivos(rede: Rede): Promise<ArquivoAlvo[]> {
+  let falhaDaApi: string;
+  try {
+    const alvos = await descobrirViaApi(rede);
+    if (alvos.length > 0) return alvos;
+    falhaDaApi = 'nenhum arquivo listado';
+  } catch (erro) {
+    falhaDaApi = descreverFalha(erro);
+  }
+
+  console.warn(`A REST API do portal falhou (${falhaDaApi}). Tentando pelo navegador...`);
+  try {
+    return await descobrirViaNavegador(rede);
+  } catch (erro) {
+    // A falha da API vai junto: no Actions, é ela que costuma explicar a outra.
+    // Do navegador basta a primeira linha; o Puppeteer anexa um tutorial às dele.
+    const falhaDoNavegador = descreverFalha(erro).split('\n')[0];
+    throw new Error(`${falhaDoNavegador}; antes, a REST API do portal: ${falhaDaApi}`);
+  }
+}
+
+/** Plano A: a REST API do Plone, a mesma que o portal usa para montar a página. */
+async function descobrirViaApi(rede: Rede): Promise<ArquivoAlvo[]> {
+  console.log(`Consultando a REST API do portal do SPED: ${PAGE_URL}`);
+  const itensDaBase = await listarItensViaApi(rede, PAGE_URL);
+
+  const pacote = itensDaBase.filter(
+    (item) =>
+      item['@type'] === 'File' &&
+      (/\.(zip|txt)$/i.test(item['@id']) || /tabelas?\s+em\s+formato\s+txt/i.test(item.title))
+  );
+  if (pacote.length > 0) {
+    console.log(`Pacote consolidado encontrado: ${pacote[0]['@id']}`);
+    return pacote.map(arquivoDoItem);
+  }
+
+  // As seções são os documentos e pastas filhos da página base.
+  const secoesDaApi = itensDaBase
+    .filter((item) => item['@type'] === 'Document' || item['@type'] === 'Folder')
+    .map((item) => item['@id']);
+  const secoes = secoesDaApi.length > 0 ? secoesDaApi : SECOES_FALLBACK;
+  console.log(
+    `Nenhum pacote .zip/.txt na página base. Lendo ${secoes.length} seção(ões)` +
+      `${secoesDaApi.length === 0 ? ' (lista de fallback)' : ''}.`
+  );
+
+  const alvos = new Map<string, ArquivoAlvo>();
+  for (const secao of secoes) {
+    const encontrados = await coletarSecaoViaApi(rede, secao);
+    console.log(`  • ${encontrados.length} arquivo(s) em ${secao.split('/').pop() ?? secao}`);
+    for (const alvo of encontrados) {
+      if (!alvos.has(alvo.url)) alvos.set(alvo.url, alvo);
+    }
+  }
+  return Array.from(alvos.values());
+}
+
+/** Plano B: o navegador renderiza as páginas, como faria uma pessoa. */
+async function descobrirViaNavegador(rede: Rede): Promise<ArquivoAlvo[]> {
+  const browser = await lancarNavegador();
+  try {
+    const page = await browser.newPage();
+    await page.setUserAgent(USER_AGENT);
+    page.setDefaultNavigationTimeout(NAV_TIMEOUT);
+    return await varrerPeloNavegador(page, rede);
+  } finally {
+    // Garante que o Chrome não fique órfão travando o runner do GitHub Actions.
+    await browser.close().catch(() => undefined);
+  }
+}
+
+async function varrerPeloNavegador(page: Page, rede: Rede): Promise<ArquivoAlvo[]> {
   console.log(`Abrindo a página do SPED: ${PAGE_URL}`);
   await page.goto(PAGE_URL, { waitUntil: 'networkidle2', timeout: NAV_TIMEOUT });
 
@@ -153,7 +243,7 @@ async function descobrirArquivos(page: Page): Promise<ArquivoAlvo[]> {
 
   const alvos = new Map<string, ArquivoAlvo>();
   for (const secao of secoes) {
-    const encontrados = await coletarSecao(page, secao);
+    const encontrados = await coletarSecao(page, secao, rede);
     for (const alvo of encontrados) {
       // @@display-file abre o arquivo no navegador; @@download entrega o binário.
       const url = alvo.url.replace('/@@display-file/', '/@@download/');
@@ -171,7 +261,7 @@ async function descobrirArquivos(page: Page): Promise<ArquivoAlvo[]> {
  * página renderizar, consultamos a mesma REST API que o próprio portal usa para
  * montar a listagem — o conteúdo é idêntico, só muda o caminho até ele.
  */
-async function coletarSecao(page: Page, secao: string): Promise<ArquivoAlvo[]> {
+async function coletarSecao(page: Page, secao: string, rede: Rede): Promise<ArquivoAlvo[]> {
   const nome = secao.split('/').pop() ?? secao;
 
   for (let tentativa = 1; tentativa <= TENTATIVAS_POR_SECAO; tentativa++) {
@@ -189,7 +279,7 @@ async function coletarSecao(page: Page, secao: string): Promise<ArquivoAlvo[]> {
   }
 
   try {
-    const encontrados = await coletarSecaoViaApi(secao);
+    const encontrados = await coletarSecaoViaApi(rede, secao);
     console.log(`  • ${encontrados.length} arquivo(s) em ${nome} (via REST API do portal)`);
     return encontrados;
   } catch (erro) {
@@ -211,36 +301,60 @@ function ehItemPortal(valor: unknown): valor is ItemPortal {
   return typeof item['@id'] === 'string' && typeof item['@type'] === 'string' && typeof item.title === 'string';
 }
 
+/** Os arquivos publicados numa seção, pela REST API do Plone. */
+async function coletarSecaoViaApi(rede: Rede, secao: string): Promise<ArquivoAlvo[]> {
+  const itens = await listarItensViaApi(rede, secao);
+  return itens.filter((item) => item['@type'] === 'File').map(arquivoDoItem);
+}
+
+/** @@download entrega o binário: é a mesma URL para a qual o link da página aponta. */
+function arquivoDoItem(item: ItemPortal): ArquivoAlvo {
+  return { url: `${item['@id']}/@@download/file`, titulo: item.title };
+}
+
 /**
- * Plano B de descoberta: a REST API do Plone. Toda página do portal tem um
- * espelho JSON em `/sped/++api++/...` que lista os filhos com tipo e título.
+ * Os itens filhos de uma página do portal. Toda página tem um espelho JSON em
+ * `/sped/++api++/...` que lista os filhos com tipo e título, em lotes de 25:
+ * `batching.next` aponta o lote seguinte. Insiste antes de desistir, como a
+ * varredura pelo navegador sempre fez.
  */
-async function coletarSecaoViaApi(secao: string): Promise<ArquivoAlvo[]> {
-  const urlApi = secao.replace('/sped/pt-br/', '/sped/++api++/pt-br/');
-  const resposta = await fetch(urlApi, {
-    headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
-  });
-  if (!resposta.ok) throw new Error(`HTTP ${resposta.status} em ${urlApi}`);
-
-  const corpo: unknown = await resposta.json();
-  const itens =
-    typeof corpo === 'object' && corpo !== null && Array.isArray((corpo as { items?: unknown }).items)
-      ? ((corpo as { items: unknown[] }).items)
-      : [];
-
-  return itens
-    .filter(ehItemPortal)
-    .filter((item) => item['@type'] === 'File')
-    .map((item) => ({ url: `${item['@id']}/@@download/file`, titulo: item.title }));
+async function listarItensViaApi(rede: Rede, pagina: string): Promise<ItemPortal[]> {
+  const inicio = pagina.replace('/sped/pt-br/', '/sped/++api++/pt-br/');
+  let falha = '';
+  for (let tentativa = 1; tentativa <= TENTATIVAS_POR_SECAO; tentativa++) {
+    try {
+      const itens: ItemPortal[] = [];
+      const lidos = new Set<string>();
+      for (let lote: string | undefined = inicio; lote && !lidos.has(lote); ) {
+        lidos.add(lote);
+        const resposta = await rede.buscar(lote, {
+          headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
+        });
+        if (!resposta.ok) throw new Error(`HTTP ${resposta.status} em ${lote}`);
+        const corpo = (await resposta.json()) as { items?: unknown; batching?: { next?: unknown } } | null;
+        if (Array.isArray(corpo?.items)) itens.push(...corpo.items.filter(ehItemPortal));
+        lote = typeof corpo?.batching?.next === 'string' ? corpo.batching.next : undefined;
+      }
+      return itens;
+    } catch (erro) {
+      falha = descreverFalha(erro);
+      if (tentativa < TENTATIVAS_POR_SECAO) {
+        const nome = pagina.replace(/\/$/, '').split('/').pop() ?? pagina;
+        console.warn(`  ! REST API sem resposta em ${nome} (tentativa ${tentativa}/${TENTATIVAS_POR_SECAO}): ${falha}`);
+        await new Promise((resolver) => setTimeout(resolver, 2_000));
+      }
+    }
+  }
+  throw new Error(falha);
 }
 
 /* -------------------------------------------------------------------------- */
 /* 2. Download                                                                */
 /* -------------------------------------------------------------------------- */
 
-/** Baixa a URL como Buffer usando o fetch nativo do Node. */
-async function baixar(url: string): Promise<Buffer> {
-  const resposta = await fetch(url, { headers: { 'User-Agent': USER_AGENT } });
+/** Baixa a URL como Buffer usando o fetch nativo do Node (ou a ponte, se o gov.br recusar). */
+async function baixar(rede: Rede, url: string): Promise<Buffer> {
+  const resposta = await rede.buscar(url, { headers: { 'User-Agent': USER_AGENT } });
   if (!resposta.ok) {
     throw new Error(`HTTP ${resposta.status} ao baixar ${url}`);
   }
@@ -856,10 +970,10 @@ function limparHtml(texto: string): string {
  *
  * Nunca derruba a sincronização: se o portal falhar, a versão anterior fica.
  */
-async function sincronizarNcm(): Promise<void> {
+async function sincronizarNcm(rede: Rede): Promise<void> {
   console.log('\nSincronizando a tabela NCM (Siscomex)...');
   try {
-    const resposta = await fetch(NCM_URL, {
+    const resposta = await rede.buscar(NCM_URL, {
       headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
       redirect: 'follow',
     });
@@ -926,10 +1040,11 @@ async function sincronizarNcm(): Promise<void> {
     console.log(`  ${codigos.length} códigos NCM salvos em ${NCM_FILE} (${tabela.fonte}).`);
   } catch (erro) {
     const existe = lerArquivo(NCM_FILE) !== undefined;
-    console.warn(
-      `  ! Tabela NCM não atualizada: ${(erro as Error).message}. ` +
-        (existe ? 'Mantida a versão anterior.' : 'Nenhuma versão anterior — a auditoria ficará sem checagem de NCM.')
-    );
+    const mensagem =
+      `Tabela NCM não atualizada: ${descreverFalha(erro)}. ` +
+      (existe ? 'Mantida a versão anterior.' : 'Nenhuma versão anterior — a auditoria ficará sem checagem de NCM.');
+    console.warn(`  ! ${mensagem}`);
+    anotar('warning', mensagem);
   }
 }
 
@@ -937,27 +1052,46 @@ async function sincronizarNcm(): Promise<void> {
 /* 5. Orquestração                                                            */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * No GitHub Actions, `::error::` e `::warning::` viram anotações no resumo do
+ * run e no e-mail de falha. Sem elas, o resumo diz só "exit code 1" e o motivo
+ * fica enterrado no log do passo, como ficou de 21 a 26/11/2026.
+ */
+function anotar(nivel: 'error' | 'warning', mensagem: string): void {
+  if (process.env.GITHUB_ACTIONS !== 'true') return;
+  const texto = mensagem.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+  console.log(`::${nivel} title=Sincronização SPED::${texto}`);
+}
+
+/** Quando a causa é conexão recusada e não há ponte configurada, a mensagem já diz o que fazer. */
+function explicarFalha(erro: unknown): string {
+  const mensagem = descreverFalha(erro);
+  const conexaoRecusada = /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|UND_ERR_|net::ERR_/.test(mensagem);
+  return conexaoRecusada && !process.env.PONTE_URL
+    ? `${mensagem}. O gov.br recusou a conexão do runner: configure a ponte (PONTE_URL e PONTE_TOKEN, seção "Ponte para o gov.br" do README).`
+    : mensagem;
+}
+
 async function syncTabelas(): Promise<void> {
   console.log('Iniciando coleta automatizada das tabelas SPED...');
   fs.mkdirSync(OUTPUT_DIR, { recursive: true });
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sped-'));
 
-  let browser: Browser | null = null;
   try {
-    browser = await lancarNavegador();
-    const page = await browser.newPage();
-    await page.setUserAgent(USER_AGENT);
-    page.setDefaultNavigationTimeout(NAV_TIMEOUT);
+    const rede = criarRede({
+      ponteUrl: process.env.PONTE_URL,
+      ponteToken: process.env.PONTE_TOKEN,
+      aviso: (mensagem) => {
+        console.warn(`  ! ${mensagem}`);
+        anotar('warning', mensagem);
+      },
+    });
 
-    const alvos = await descobrirArquivos(page);
+    const alvos = await descobrirArquivos(rede);
     if (alvos.length === 0) {
       throw new Error('Nenhum arquivo de tabela foi localizado no portal do SPED.');
     }
     console.log(`\n${alvos.length} arquivo(s) para processar.`);
-
-    // O navegador já cumpriu seu papel; libera antes da fase de parsing.
-    await browser.close();
-    browser = null;
 
     const registros = new Map<string, RegraTabelaSped>();
     const ignorados: string[] = [];
@@ -972,7 +1106,7 @@ async function syncTabelas(): Promise<void> {
       }
       
       try {
-        const buffer = await baixar(alvo.url);
+        const buffer = await baixar(rede, alvo.url);
         const tabelas = await converter(buffer, alvo.titulo, tmpDir);
         let novos = 0;
         for (const tabela of tabelas) {
@@ -1066,15 +1200,12 @@ async function syncTabelas(): Promise<void> {
 
     // A tabela NCM é independente das tabelas do SPED: falhar aqui não pode
     // desfazer o trabalho acima, por isso ela trata os próprios erros.
-    await sincronizarNcm();
+    await sincronizarNcm(rede);
   } catch (erro) {
     console.error('Erro durante a sincronização:', erro);
+    anotar('error', explicarFalha(erro));
     process.exitCode = 1;
   } finally {
-    // Garante que o Chrome não fique órfão travando o runner do GitHub Actions.
-    if (browser) {
-      await browser.close().catch(() => undefined);
-    }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }

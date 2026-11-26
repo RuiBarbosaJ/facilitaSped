@@ -58,6 +58,7 @@ jobs:
           cache: 'npm'
 
       # O Chrome do Puppeteer tem ~170 MB; cacheá-lo evita rebaixar a cada run.
+      # Ele é a reserva da descoberta: só abre se a REST API do portal falhar.
       - name: Cache do navegador do Puppeteer
         uses: actions/cache@v4
         with:
@@ -73,7 +74,15 @@ jobs:
       - name: Garantir o Chrome do Puppeteer
         run: npx puppeteer browsers install chrome
 
+      # Desde 21/11/2026 o www.gov.br derruba as conexões vindas dos runners do
+      # GitHub. Quando isso acontece, o robô repete o pedido pela ponte
+      # (ponte/worker.js, um Cloudflare Worker) e avisa no resumo do run. Sem a
+      # ponte configurada, o run falha com uma anotação que explica o motivo.
+      # Configuração: seção "Ponte para o gov.br" do README.
       - name: Run sync script
+        env:
+          PONTE_URL: ${{ vars.PONTE_URL || secrets.PONTE_URL }}
+          PONTE_TOKEN: ${{ secrets.PONTE_TOKEN }}
         run: npx tsx scripts/sync-tabelas.ts
 
       - name: Check for changes
